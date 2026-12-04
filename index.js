@@ -25,7 +25,7 @@ pool.on('error', (err) => {
     console.error('Unexpected PostgreSQL pool error:', err);
 });
 
-// Database initialization is intentionally disabled: tables already exist in Neon.
+// Apply schema.sql to the configured PostgreSQL database before starting the API.
 
 function jsonValue(value, fieldName) {
     if (value === undefined) return undefined;
