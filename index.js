@@ -286,18 +286,62 @@ app.post('/api/houses', async (req, res, next) => {
 });
 app.put('/api/houses/:id', async (req, res) => {
     try {
-        const { owner_id, description, localisation, imgs = [], options = [] } = req.body;
-        if (!owner_id) return res.status(400).json({ error: 'owner_id is required' });
-        const { rows } = await pool.query(
-            `UPDATE houses SET owner_id=$1, description=$2, localisation=$3, imgs=$4, options=$5
-             WHERE id=$6 RETURNING *`,
-            [owner_id, description || null, localisation || null, jsonValue(imgs, 'imgs'), jsonValue(options, 'options'), req.params.id]
-        );
-        if (!rows.length) return res.status(404).json({ error: 'House not found' });
-        res.json(rows[0]);
-    } catch (error) { sendError(res, error); }
-});
+        const {
+            owner_id,
+            description,
+            localisation,
+            imgs = [],
+            options = [],
+            price,
+            currency = 'TND',
+        } = req.body;
 
+        if (!owner_id) {
+            return res.status(400).json({ error: 'owner_id is required' });
+        }
+
+        const amount = Number(price);
+        if (
+            price === undefined ||
+            price === null ||
+            price === '' ||
+            !Number.isFinite(amount) ||
+            amount < 0
+        ) {
+            return res.status(400).json({ error: 'Price must be a non-negative number.' });
+        }
+
+        if (!['EUR', 'USD', 'TND'].includes(currency)) {
+            return res.status(400).json({ error: 'Unsupported currency.' });
+        }
+
+        const { rows } = await pool.query(
+            `UPDATE houses
+             SET owner_id=$1, description=$2, localisation=$3,
+                 imgs=$4, options=$5, price=$6, currency=$7
+             WHERE id=$8
+             RETURNING *`,
+            [
+                owner_id,
+                description || null,
+                localisation || null,
+                jsonValue(imgs, 'imgs'),
+                jsonValue(options, 'options'),
+                amount,
+                currency,
+                req.params.id,
+            ]
+        );
+
+        if (!rows.length) {
+            return res.status(404).json({ error: 'House not found' });
+        }
+
+        return res.json(rows[0]);
+    } catch (error) {
+        return sendError(res, error);
+    }
+});
 app.patch('/api/houses/:id', async (req, res) => {
     try {
         const fields = ['owner_id', 'description', 'localisation', 'imgs', 'options'];
