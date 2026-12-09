@@ -399,14 +399,31 @@ app.get('/api/reservations/:id', async (req, res) => {
 
 app.post('/api/reservations', async (req, res) => {
     try {
-        const { user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme = false } = req.body;
+        const {
+            user_client_id,
+            user_owner_id,
+            house_id,
+            date_in,
+            date_out,
+            montant,
+            confirme = false,
+            rejected = false,
+            mode_paiement = null,
+        } = req.body;
         if (!user_client_id || !user_owner_id || !house_id || !date_in || !date_out || montant === undefined) {
             return res.status(400).json({ error: 'user_client_id, user_owner_id, house_id, date_in, date_out and montant are required' });
         }
+        if (typeof rejected !== 'boolean') {
+            return res.status(400).json({ error: 'rejected must be a boolean' });
+        }
+        if (mode_paiement !== null && typeof mode_paiement !== 'string') {
+            return res.status(400).json({ error: 'mode_paiement must be a string or null' });
+        }
         const { rows } = await pool.query(
-            `INSERT INTO reservations (user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-            [user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme]
+            `INSERT INTO reservations
+                (user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme, rejected, mode_paiement)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+            [user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme, rejected, mode_paiement]
         );
         res.status(201).json(rows[0]);
     } catch (error) { sendError(res, error); }
@@ -414,14 +431,32 @@ app.post('/api/reservations', async (req, res) => {
 
 app.put('/api/reservations/:id', async (req, res) => {
     try {
-        const { user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme = false } = req.body;
+        const {
+            user_client_id,
+            user_owner_id,
+            house_id,
+            date_in,
+            date_out,
+            montant,
+            confirme = false,
+            rejected = false,
+            mode_paiement = null,
+        } = req.body;
         if (!user_client_id || !user_owner_id || !house_id || !date_in || !date_out || montant === undefined) {
             return res.status(400).json({ error: 'user_client_id, user_owner_id, house_id, date_in, date_out and montant are required' });
         }
+        if (typeof rejected !== 'boolean') {
+            return res.status(400).json({ error: 'rejected must be a boolean' });
+        }
+        if (mode_paiement !== null && typeof mode_paiement !== 'string') {
+            return res.status(400).json({ error: 'mode_paiement must be a string or null' });
+        }
         const { rows } = await pool.query(
-            `UPDATE reservations SET user_client_id=$1,user_owner_id=$2,house_id=$3,date_in=$4,date_out=$5,montant=$6,confirme=$7
-             WHERE id=$8 RETURNING *`,
-            [user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme, req.params.id]
+            `UPDATE reservations
+             SET user_client_id=$1,user_owner_id=$2,house_id=$3,date_in=$4,date_out=$5,
+                 montant=$6,confirme=$7,rejected=$8,mode_paiement=$9
+             WHERE id=$10 RETURNING *`,
+            [user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme, rejected, mode_paiement, req.params.id]
         );
         if (!rows.length) return res.status(404).json({ error: 'Reservation not found' });
         res.json(rows[0]);
@@ -430,9 +465,18 @@ app.put('/api/reservations/:id', async (req, res) => {
 
 app.patch('/api/reservations/:id', async (req, res) => {
     try {
-        const fields = ['user_client_id', 'user_owner_id', 'house_id', 'date_in', 'date_out', 'montant', 'confirme'];
+        const fields = ['user_client_id', 'user_owner_id', 'house_id', 'date_in', 'date_out', 'montant', 'confirme', 'rejected', 'mode_paiement'];
         const entries = fields.filter((field) => Object.prototype.hasOwnProperty.call(req.body, field));
         if (!entries.length) return res.status(400).json({ error: 'No fields provided' });
+
+        if (entries.includes('rejected') && typeof req.body.rejected !== 'boolean') {
+            return res.status(400).json({ error: 'rejected must be a boolean' });
+        }
+        if (entries.includes('mode_paiement') &&
+            req.body.mode_paiement !== null &&
+            typeof req.body.mode_paiement !== 'string') {
+            return res.status(400).json({ error: 'mode_paiement must be a string or null' });
+        }
 
         const values = entries.map((field) => req.body[field]);
         const assignments = entries.map((field, index) => `${field}=$${index + 1}`);
