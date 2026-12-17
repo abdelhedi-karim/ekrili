@@ -433,9 +433,11 @@ app.post('/api/reservations', async (req, res) => {
         if (typeof rejected !== 'boolean') {
             return res.status(400).json({ error: 'rejected must be a boolean' });
         }
-        if (mode_paiement !== null && typeof mode_paiement !== 'string') {
-            return res.status(400).json({ error: 'mode_paiement must be a string or null' });
-        }
+       if (mode_paiement !== null && typeof mode_paiement !== 'boolean') {
+    return res.status(400).json({
+        error: 'mode_paiement must be a boolean or null',
+    });
+}
         const { rows } = await pool.query(
             `INSERT INTO reservations
                 (user_client_id, user_owner_id, house_id, date_in, date_out, montant, confirme, rejected, mode_paiement)
