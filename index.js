@@ -561,6 +561,11 @@ app.post('/api/prolongations', async (req, res) => {
         if (!reservationId || !req.body.new_date_out || rawPrice === undefined) {
             return res.status(400).json({ error: 'reservation_id, new_date_out and price are required' });
         }
+        const type = req.body.type === undefined ? false : req.body.type;
+        const payer = req.body.payer === undefined ? false : req.body.payer;
+        if (typeof type !== 'boolean' || typeof payer !== 'boolean') {
+            return res.status(400).json({ error: 'type and payer must be booleans' });
+        }
         const newDateOut = req.body.new_date_out;
         parseDateOnly(newDateOut, 'new_date_out');
         const price = Number(rawPrice);
@@ -594,10 +599,10 @@ app.post('/api/prolongations', async (req, res) => {
         await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2', [newDateOut, reservationId]);
         const { rows } = await client.query(
             `INSERT INTO prolongation
-                (reservation_id, user_client_id, user_owner_id, house_id, last_night, new_date_out, number_of_days, price)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+                (reservation_id, user_client_id, user_owner_id, house_id, last_night, new_date_out, number_of_days, price, type, payer)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
             [reservationId, reservation.user_client_id, reservation.user_owner_id, reservation.house_id,
-             lastNight, newDateOut, numberOfDays, price]
+             lastNight, newDateOut, numberOfDays, price, type, payer]
         );
         await client.query('COMMIT');
         res.status(201).json(rows[0]);
@@ -615,6 +620,11 @@ app.put('/api/prolongations/:id', async (req, res) => {
         const rawPrice = req.body.price !== undefined ? req.body.price : req.body.montant;
         if (!req.body.reservation_id || !req.body.new_date_out || rawPrice === undefined) {
             return res.status(400).json({ error: 'reservation_id, new_date_out and price are required' });
+        }
+        const type = req.body.type === undefined ? false : req.body.type;
+        const payer = req.body.payer === undefined ? false : req.body.payer;
+        if (typeof type !== 'boolean' || typeof payer !== 'boolean') {
+            return res.status(400).json({ error: 'type and payer must be booleans' });
         }
         const price = Number(rawPrice);
         if (!Number.isFinite(price) || price < 0) {
@@ -646,8 +656,8 @@ app.put('/api/prolongations/:id', async (req, res) => {
         const numberOfDays = (newDate - previousDate) / 86400000;
         const { rows } = await client.query(
             `UPDATE prolongation SET reservation_id=$1, new_date_out=$2, number_of_days=$3, price=$4,
-                updated_at=NOW() WHERE id=$5 RETURNING *`,
-            [req.body.reservation_id, req.body.new_date_out, numberOfDays, price, req.params.id]
+                type=$5, payer=$6, updated_at=NOW() WHERE id=$7 RETURNING *`,
+            [req.body.reservation_id, req.body.new_date_out, numberOfDays, price, type, payer, req.params.id]
         );
         await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2', [req.body.new_date_out, req.body.reservation_id]);
         await client.query('COMMIT');
@@ -661,24 +671,58 @@ app.put('/api/prolongations/:id', async (req, res) => {
 });
 
 app.patch('/api/prolongations/:id', async (req, res) => {
+    const client = await pool.connect();
     try {
-        if (!Object.keys(req.body).some((key) => ['new_date_out', 'price', 'montant'].includes(key))) {
+        if (!Object.keys(req.body).some((key) => ['new_date_out', 'price', 'montant', 'type', 'payer'].includes(key))) {
             return res.status(400).json({ error: 'No supported fields provided' });
         }
-        const existing = await pool.query(
-            'SELECT reservation_id, new_date_out, price FROM prolongation WHERE id=$1',
-            [req.params.id]
-        );
-        if (!existing.rows.length) return res.status(404).json({ error: 'Prolongation not found' });
+        await client.query('BEGIN');
+        const existing = await client.query('SELECT * FROM prolongation WHERE id=$1', [req.params.id]);
+        if (!existing.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Prolongation not found' });
+        }
         const current = existing.rows[0];
         const price = req.body.price !== undefined ? req.body.price : (req.body.montant !== undefined ? req.body.montant : current.price);
         const newDateOut = req.body.new_date_out !== undefined
             ? req.body.new_date_out
             : (typeof current.new_date_out === 'string' ? current.new_date_out : current.new_date_out.toISOString().slice(0, 10));
-        req.method = 'PUT';
-        req.body = { reservation_id: current.reservation_id, new_date_out: newDateOut, price };
-        app.handle(req, res);
-    } catch (error) { sendError(res, error); }
+        const type = req.body.type !== undefined ? req.body.type : current.type;
+        const payer = req.body.payer !== undefined ? req.body.payer : current.payer;
+        const numericPrice = Number(price);
+        if (!Number.isFinite(numericPrice) || numericPrice < 0) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'price must be a non-negative number' });
+        }
+        if (typeof type !== 'boolean' || typeof payer !== 'boolean') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'type and payer must be booleans' });
+        }
+        const lastNight = typeof current.last_night === 'string'
+            ? current.last_night
+            : current.last_night.toISOString().slice(0, 10);
+        const previousCheckout = addDays(parseDateOnly(lastNight, 'last_night'), 1);
+        const previousDate = parseDateOnly(previousCheckout, 'previous checkout');
+        const newDate = parseDateOnly(newDateOut, 'new_date_out');
+        if (newDate <= previousDate) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'new_date_out must be after the previous checkout date' });
+        }
+        const numberOfDays = (newDate - previousDate) / 86400000;
+        const { rows } = await client.query(
+            `UPDATE prolongation SET new_date_out=$1, number_of_days=$2, price=$3, type=$4, payer=$5,
+                updated_at=NOW() WHERE id=$6 RETURNING *`,
+            [newDateOut, numberOfDays, numericPrice, type, payer, req.params.id]
+        );
+        await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2', [newDateOut, current.reservation_id]);
+        await client.query('COMMIT');
+        res.json(rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        sendError(res, error);
+    } finally {
+        client.release();
+    }
 });
 
 app.delete('/api/prolongations/:id', async (req, res) => {
