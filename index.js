@@ -50,8 +50,25 @@ function sendError(res, error) {
     return res.status(status).json({ error: status === 500 ? 'Internal server error' : error.message });
 }
 
+function parseDateOnly(value, fieldName) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        throw Object.assign(new Error(`${fieldName} must be a YYYY-MM-DD date`), { status: 400 });
+    }
+    const date = new Date(`${value}T00:00:00Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+        throw Object.assign(new Error(`${fieldName} must be a valid date`), { status: 400 });
+    }
+    return date;
+}
+
+function addDays(date, days) {
+    const result = new Date(date);
+    result.setUTCDate(result.getUTCDate() + days);
+    return result.toISOString().slice(0, 10);
+}
+
 app.get('/', (req, res) => {
-    res.json({ message: 'Aluco API', endpoints: ['/api/users', '/api/houses', '/api/reservations'] });
+    res.json({ message: 'Aluco API', endpoints: ['/api/users', '/api/houses', '/api/reservations', '/api/prolongations'] });
 });
 
 // USERS
@@ -497,6 +514,208 @@ app.delete('/api/reservations/:id', async (req, res) => {
         if (!rows.length) return res.status(404).json({ error: 'Reservation not found' });
         res.json({ message: 'Reservation deleted', id: rows[0].id });
     } catch (error) { sendError(res, error); }
+});
+
+// PROLONGATIONS
+app.get('/api/prolongations', async (req, res) => {
+    try {
+        const params = [];
+        const filters = [];
+        if (req.query.reservation_id) {
+            params.push(req.query.reservation_id);
+            filters.push(`reservation_id=$${params.length}`);
+        }
+        if (req.query.client_id) {
+            params.push(req.query.client_id);
+            filters.push(`user_client_id=$${params.length}`);
+        }
+        if (req.query.owner_id) {
+            params.push(req.query.owner_id);
+            filters.push(`user_owner_id=$${params.length}`);
+        }
+        if (req.query.house_id) {
+            params.push(req.query.house_id);
+            filters.push(`house_id=$${params.length}`);
+        }
+        let sql = 'SELECT * FROM prolongation';
+        if (filters.length) sql += ` WHERE ${filters.join(' AND ')}`;
+        sql += ' ORDER BY id';
+        const { rows } = await pool.query(sql, params);
+        res.json(rows);
+    } catch (error) { sendError(res, error); }
+});
+
+app.get('/api/prolongations/:id', async (req, res) => {
+    try {
+        const { rows } = await pool.query('SELECT * FROM prolongation WHERE id=$1', [req.params.id]);
+        if (!rows.length) return res.status(404).json({ error: 'Prolongation not found' });
+        res.json(rows[0]);
+    } catch (error) { sendError(res, error); }
+});
+
+app.post('/api/prolongations', async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const reservationId = req.body.reservation_id;
+        const rawPrice = req.body.price !== undefined ? req.body.price : req.body.montant;
+        if (!reservationId || !req.body.new_date_out || rawPrice === undefined) {
+            return res.status(400).json({ error: 'reservation_id, new_date_out and price are required' });
+        }
+        const newDateOut = req.body.new_date_out;
+        parseDateOnly(newDateOut, 'new_date_out');
+        const price = Number(rawPrice);
+        if (!Number.isFinite(price) || price < 0) {
+            return res.status(400).json({ error: 'price must be a non-negative number' });
+        }
+
+        await client.query('BEGIN');
+        const reservationResult = await client.query(
+            'SELECT id, user_client_id, user_owner_id, house_id, date_out FROM reservations WHERE id=$1',
+            [reservationId]
+        );
+        if (!reservationResult.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Reservation not found' });
+        }
+        const reservation = reservationResult.rows[0];
+        const oldDateOut = typeof reservation.date_out === 'string'
+            ? reservation.date_out
+            : reservation.date_out.toISOString().slice(0, 10);
+        parseDateOnly(oldDateOut, 'reservation date_out');
+        const oldDate = parseDateOnly(oldDateOut, 'reservation date_out');
+        const newDate = parseDateOnly(newDateOut, 'new_date_out');
+        if (newDate <= oldDate) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'new_date_out must be after the reservation date_out' });
+        }
+        const numberOfDays = (newDate - oldDate) / 86400000;
+        const lastNight = addDays(oldDate, -1);
+
+        await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2', [newDateOut, reservationId]);
+        const { rows } = await client.query(
+            `INSERT INTO prolongation
+                (reservation_id, user_client_id, user_owner_id, house_id, last_night, new_date_out, number_of_days, price)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+            [reservationId, reservation.user_client_id, reservation.user_owner_id, reservation.house_id,
+             lastNight, newDateOut, numberOfDays, price]
+        );
+        await client.query('COMMIT');
+        res.status(201).json(rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        sendError(res, error);
+    } finally {
+        client.release();
+    }
+});
+
+app.put('/api/prolongations/:id', async (req, res) => {
+    const client = await pool.connect();
+    try {
+        const rawPrice = req.body.price !== undefined ? req.body.price : req.body.montant;
+        if (!req.body.reservation_id || !req.body.new_date_out || rawPrice === undefined) {
+            return res.status(400).json({ error: 'reservation_id, new_date_out and price are required' });
+        }
+        const price = Number(rawPrice);
+        if (!Number.isFinite(price) || price < 0) {
+            return res.status(400).json({ error: 'price must be a non-negative number' });
+        }
+        parseDateOnly(req.body.new_date_out, 'new_date_out');
+
+        await client.query('BEGIN');
+        const prolongationResult = await client.query('SELECT * FROM prolongation WHERE id=$1', [req.params.id]);
+        if (!prolongationResult.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Prolongation not found' });
+        }
+        const current = prolongationResult.rows[0];
+        if (Number(current.reservation_id) !== Number(req.body.reservation_id)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'reservation_id cannot be changed' });
+        }
+        const previousCheckout = addDays(
+            typeof current.last_night === 'string' ? parseDateOnly(current.last_night, 'last_night') : current.last_night,
+            1
+        );
+        const previousDate = parseDateOnly(previousCheckout, 'previous checkout');
+        const newDate = parseDateOnly(req.body.new_date_out, 'new_date_out');
+        if (newDate <= previousDate) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'new_date_out must be after the previous checkout date' });
+        }
+        const numberOfDays = (newDate - previousDate) / 86400000;
+        const { rows } = await client.query(
+            `UPDATE prolongation SET reservation_id=$1, new_date_out=$2, number_of_days=$3, price=$4,
+                updated_at=NOW() WHERE id=$5 RETURNING *`,
+            [req.body.reservation_id, req.body.new_date_out, numberOfDays, price, req.params.id]
+        );
+        await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2', [req.body.new_date_out, req.body.reservation_id]);
+        await client.query('COMMIT');
+        res.json(rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        sendError(res, error);
+    } finally {
+        client.release();
+    }
+});
+
+app.patch('/api/prolongations/:id', async (req, res) => {
+    try {
+        if (!Object.keys(req.body).some((key) => ['new_date_out', 'price', 'montant'].includes(key))) {
+            return res.status(400).json({ error: 'No supported fields provided' });
+        }
+        const existing = await pool.query(
+            'SELECT reservation_id, new_date_out, price FROM prolongation WHERE id=$1',
+            [req.params.id]
+        );
+        if (!existing.rows.length) return res.status(404).json({ error: 'Prolongation not found' });
+        const current = existing.rows[0];
+        const price = req.body.price !== undefined ? req.body.price : (req.body.montant !== undefined ? req.body.montant : current.price);
+        const newDateOut = req.body.new_date_out !== undefined
+            ? req.body.new_date_out
+            : (typeof current.new_date_out === 'string' ? current.new_date_out : current.new_date_out.toISOString().slice(0, 10));
+        req.method = 'PUT';
+        req.body = { reservation_id: current.reservation_id, new_date_out: newDateOut, price };
+        app.handle(req, res);
+    } catch (error) { sendError(res, error); }
+});
+
+app.delete('/api/prolongations/:id', async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const prolongationResult = await client.query('SELECT * FROM prolongation WHERE id=$1', [req.params.id]);
+        if (!prolongationResult.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Prolongation not found' });
+        }
+        const prolongation = prolongationResult.rows[0];
+        await client.query('DELETE FROM prolongation WHERE id=$1', [req.params.id]);
+        const reservationResult = await client.query('SELECT date_out FROM reservations WHERE id=$1', [prolongation.reservation_id]);
+        if (reservationResult.rows.length) {
+            const reservationDateOut = typeof reservationResult.rows[0].date_out === 'string'
+                ? reservationResult.rows[0].date_out
+                : reservationResult.rows[0].date_out.toISOString().slice(0, 10);
+            const prolongationDateOut = typeof prolongation.new_date_out === 'string'
+                ? prolongation.new_date_out
+                : prolongation.new_date_out.toISOString().slice(0, 10);
+            if (reservationDateOut === prolongationDateOut) {
+                const previousCheckout = typeof prolongation.last_night === 'string'
+                    ? prolongation.last_night
+                    : prolongation.last_night.toISOString().slice(0, 10);
+                await client.query('UPDATE reservations SET date_out=$1 WHERE id=$2',
+                    [addDays(parseDateOnly(previousCheckout, 'last_night'), 1), prolongation.reservation_id]);
+            }
+        }
+        await client.query('COMMIT');
+        res.json({ message: 'Prolongation deleted', id: Number(req.params.id) });
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        sendError(res, error);
+    } finally {
+        client.release();
+    }
 });
 
 app.use((req, res) => res.status(404).json({ error: 'Route not found' }));
